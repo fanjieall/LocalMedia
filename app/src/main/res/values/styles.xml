@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#9AD7FF</item>
+        <item name="android:windowBackground">#0C1119</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/AppDialog</item>
+    </style>
+
+    <style name="AppDialog" parent="android:style/Theme.Material.Dialog">
+        <item name="android:windowBackground">@drawable/bg_dialog</item>
+        <item name="android:colorAccent">#8FD8FA</item>
+        <item name="android:textColorPrimary">#E8EEF6</item>
+        <item name="android:textColorSecondary">#9FADC0</item>
+        <item name="android:colorBackground">#141A24</item>
+    </style>
+</resources>
