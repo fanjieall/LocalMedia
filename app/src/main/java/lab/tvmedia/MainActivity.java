@@ -5,8 +5,10 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.IntentSender;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -15,12 +17,14 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -30,6 +34,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import android.widget.VideoView;
 
 import java.io.IOException;
@@ -50,6 +55,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class MainActivity extends Activity {
     private static final int TREE_REQUEST = 10;
     private static final int IMAGE_PERMISSION_REQUEST = 11;
+    private static final int DELETE_REQUEST = 12;
+    private static final int MOVE_TREE_REQUEST = 14;
     private static final int AI_CANDIDATE_LIMIT = 60;
     private static final int AI_WALL_LIMIT = 9;
     private static final int AI_SHOW_LIMIT = 16;
@@ -62,6 +69,9 @@ public final class MainActivity extends Activity {
     private final List<MediaEntry> images = new ArrayList<>();
     private MediaRepository repository;
     private ImageLoader loader;
+    private MetadataStore meta;
+    private LibraryScanner scanner;
+    private ContentObserver libraryObserver;
     private MediaRepository.Source source;
     private ImageIndex index;
     private FrameLayout root;
@@ -85,6 +95,16 @@ public final class MainActivity extends Activity {
     private final Map<String, String> aiCaptions = new LinkedHashMap<>();
     private String aiTitle;
     private int aiEpoch;
+    private boolean favoritesSelected;
+    private boolean searchSelected;
+    private String lastSearchQuery;
+    private View aiRowView;
+    private View favoritesRowView;
+    private View searchRowView;
+    private final Map<String, String> titleOverrides = new LinkedHashMap<>();
+    private final Map<String, String> tagOverrides = new LinkedHashMap<>();
+    private MediaEntry pendingDeleteEntry;
+    private MediaEntry pendingMoveEntry;
     private final Set<String> selectedLocations = new LinkedHashSet<>();
     private boolean selectionMode;
     private List<MediaEntry> browseEntries;
@@ -119,6 +139,15 @@ public final class MainActivity extends Activity {
     private boolean videoSeekable;
     private boolean videoEnded;
     private boolean videoFailed;
+    private final List<MediaEntry> videoQueue = new ArrayList<>();
+    private int videoQueueIndex;
+    private int videoLoopMode = PlaybackRules.LOOP_OFF;
+    private long videoResumeMillis;
+    private long videoLastSaveMs;
+    private TextView videoHeadingView;
+    private Button videoPrevButton;
+    private Button videoNextButton;
+    private Button videoLoopButton;
     private final Runnable slideTick = () -> {
         if (slideshow && viewer != null && foreground) {
             showImage(BrowserRules.imageIndex(currentImage, 1, images.size(), true));
@@ -129,6 +158,10 @@ public final class MainActivity extends Activity {
             if (videoViewer == null) return;
             updateVideoStatus();
             if (videoPrepared && !videoEnded && !videoFailed && foreground) {
+                if (videoSurface != null && videoSurface.isPlaying()
+                        && System.currentTimeMillis() - videoLastSaveMs >= PlaybackRules.SAVE_INTERVAL_MILLIS) {
+                    saveVideoProgress();
+                }
                 main.postDelayed(this, 500);
             }
         }
@@ -156,7 +189,20 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         repository = new MediaRepository(this);
         loader = new ImageLoader(getContentResolver());
+        meta = new MetadataStore(this);
+        scanner = new LibraryScanner(repository, meta, storage, main, (scope, items, removed) -> {
+            refreshOverrides();
+            if (grid != null && grid.getAdapter() != null) ((BaseAdapter) grid.getAdapter()).notifyDataSetChanged();
+        });
+        libraryObserver = new ContentObserver(main) {
+            @Override public void onChange(boolean selfChange) {
+                if (scanner != null) scanner.scheduleNow();
+            }
+        };
+        getContentResolver().registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, libraryObserver);
+        getContentResolver().registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, libraryObserver);
         buildBrowser();
+        videoLoopMode = getPreferences(MODE_PRIVATE).getInt("loop", PlaybackRules.LOOP_OFF);
         String savedTree = getPreferences(MODE_PRIVATE).getString("tree", null);
         if (savedTree != null) {
             Uri tree = Uri.parse(savedTree);
@@ -292,8 +338,17 @@ public final class MainActivity extends Activity {
             if (selectionMode) toggleSelection(position);
             else openEntry(position);
         });
+        grid.setOnItemLongClickListener((parent, view, position, itemId) -> {
+            if (selectionMode) return false;
+            showItemActions(position);
+            return true;
+        });
         grid.setOnKeyListener((view, keyCode, event) -> {
             if (event.getAction() != KeyEvent.ACTION_DOWN || entries.isEmpty()) return false;
+            if (keyCode == KeyEvent.KEYCODE_MENU) {
+                showItemActions(grid.getSelectedItemPosition());
+                return true;
+            }
             int position = Math.max(0, grid.getSelectedItemPosition());
             if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && position % 3 == 0) {
                 focusCategory();
@@ -497,8 +552,8 @@ public final class MainActivity extends Activity {
 
     private void chooseTree() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
         ResolveInfo resolved = getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
         if (resolved == null || resolved.activityInfo == null
                 || ("com.android.tv.frameworkpackagestubs".equals(resolved.activityInfo.packageName)
@@ -523,6 +578,8 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == DELETE_REQUEST) { handleDeleteResult(resultCode); return; }
+        if (requestCode == MOVE_TREE_REQUEST) { handleMoveTreeResult(resultCode, data); return; }
         if (requestCode != TREE_REQUEST) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             status.setText(R.string.selection_cancelled);
@@ -536,7 +593,15 @@ public final class MainActivity extends Activity {
                 return;
             }
             if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
-                getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                int mode = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                if ((data.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+                    mode |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                }
+                try {
+                    getContentResolver().takePersistableUriPermission(tree, mode);
+                } catch (SecurityException ignored) {
+                    getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
             }
             boolean persistent = (data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0;
             loadSource(MediaRepository.Source.tree(getString(R.string.authorized_directory), tree), () -> {
@@ -548,12 +613,253 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void editEntry(MediaEntry entry) {
+        if (entry == null) return;
+        if (entry.kind == MediaEntry.Kind.DIRECTORY) {
+            Toast.makeText(this, R.string.rename_unsupported, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String key = keyOf(entry);
+        if (key == null) return;
+        MetadataStore.TitleOverride existing = meta.override(key);
+        EditText nameInput = new EditText(this);
+        nameInput.setSingleLine(true);
+        nameInput.setHint(R.string.edit_name_hint);
+        nameInput.setText(existing != null && existing.customTitle != null && !existing.customTitle.isEmpty()
+                ? existing.customTitle : entry.name);
+        nameInput.setSelection(nameInput.getText().length());
+        EditText tagsInput = new EditText(this);
+        tagsInput.setSingleLine(true);
+        tagsInput.setHint(R.string.edit_tags_hint);
+        tagsInput.setText(existing != null && existing.tags != null ? existing.tags : "");
+        LinearLayout form = column();
+        form.setPadding(dp(20), dp(6), dp(20), 0);
+        form.addView(nameInput);
+        form.addView(tagsInput);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.edit_title)
+                .setView(form)
+                .setPositiveButton(R.string.edit_saved, (dialog, which) -> saveEdit(entry, key,
+                        nameInput.getText().toString().trim(), tagsInput.getText().toString().trim()))
+                .setNegativeButton(R.string.cancel, null);
+        if (isMediaStoreEntry(entry)) builder.setMessage(R.string.edit_override_note);
+        builder.show();
+    }
+
+    private void saveEdit(MediaEntry entry, String oldKey, String name, String tags) {
+        if (isMediaStoreEntry(entry)) {
+            meta.setOverride(oldKey, name.equals(entry.name) ? null : name, tags);
+            refreshOverrides();
+            Toast.makeText(this, R.string.edit_saved, Toast.LENGTH_SHORT).show();
+            refreshCurrentList();
+            return;
+        }
+        boolean renamed = !name.isEmpty() && !name.equals(entry.name);
+        if (!renamed) {
+            meta.setOverride(oldKey, null, tags);
+            refreshOverrides();
+            Toast.makeText(this, R.string.edit_saved, Toast.LENGTH_SHORT).show();
+            refreshCurrentList();
+            return;
+        }
+        storage.execute(() -> {
+            boolean ok;
+            String newKey = oldKey;
+            try {
+                Uri renamedUri = DocumentsContract.renameDocument(getContentResolver(), Uri.parse(entry.location), name);
+                ok = renamedUri != null;
+                if (ok) {
+                    String derived = MetadataRules.keyForLocation(renamedUri.toString());
+                    if (derived != null) newKey = derived;
+                }
+            } catch (Exception failure) {
+                ok = false;
+            }
+            boolean success = ok;
+            String targetKey = newKey;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                if (!success) {
+                    Toast.makeText(this, R.string.rename_failed, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                meta.migrateKey(oldKey, targetKey);
+                meta.setOverride(targetKey, null, tags);
+                refreshOverrides();
+                Toast.makeText(this, R.string.edit_saved, Toast.LENGTH_SHORT).show();
+                if (scanner != null) scanner.scheduleNow();
+                refreshCurrentList();
+            });
+        });
+    }
+
+    private void deleteEntry(MediaEntry entry) {
+        if (entry == null || entry.kind == MediaEntry.Kind.DIRECTORY) {
+            Toast.makeText(this, R.string.delete_unsupported, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String key = keyOf(entry);
+        if (key == null) return;
+        if (isMediaStoreEntry(entry)) {
+            try {
+                IntentSender sender = MediaStore.createDeleteRequest(getContentResolver(),
+                        java.util.Collections.singletonList(Uri.parse(entry.location))).getIntentSender();
+                pendingDeleteEntry = entry;
+                startIntentSenderForResult(sender, DELETE_REQUEST, null, 0, 0, 0);
+            } catch (IntentSender.SendIntentException | RuntimeException failure) {
+                Toast.makeText(this, R.string.delete_unsupported, Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setMessage(getString(R.string.delete_confirm_message, displayWithTags(entry)))
+                .setPositiveButton(R.string.action_delete, (dialog, which) ->
+                        deleteDocument(entry, key, Uri.parse(entry.location)))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void deleteDocument(MediaEntry entry, String key, Uri uri) {
+        storage.execute(() -> {
+            boolean ok;
+            try {
+                ok = DocumentsContract.deleteDocument(getContentResolver(), uri);
+            } catch (Exception failure) {
+                ok = false;
+            }
+            boolean success = ok;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                if (!success) {
+                    Toast.makeText(this, R.string.delete_unsupported, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                meta.removeItem(key);
+                refreshOverrides();
+                Toast.makeText(this, R.string.delete_done, Toast.LENGTH_SHORT).show();
+                if (scanner != null) scanner.scheduleNow();
+                refreshCurrentList();
+            });
+        });
+    }
+
+    private void handleDeleteResult(int resultCode) {
+        MediaEntry entry = pendingDeleteEntry;
+        pendingDeleteEntry = null;
+        if (resultCode != RESULT_OK || entry == null) {
+            Toast.makeText(this, R.string.delete_cancelled, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String key = keyOf(entry);
+        if (key != null) meta.removeItem(key);
+        refreshOverrides();
+        Toast.makeText(this, R.string.delete_done, Toast.LENGTH_SHORT).show();
+        if (scanner != null) scanner.scheduleNow();
+        refreshCurrentList();
+    }
+
+    private void moveEntry(MediaEntry entry) {
+        if (entry == null || entry.kind == MediaEntry.Kind.DIRECTORY || isMediaStoreEntry(entry)) {
+            Toast.makeText(this, R.string.move_unsupported, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        ResolveInfo resolved = getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+        if (resolved == null || resolved.activityInfo == null
+                || ("com.android.tv.frameworkpackagestubs".equals(resolved.activityInfo.packageName)
+                && resolved.activityInfo.name.contains("DocumentsStub"))) {
+            Toast.makeText(this, R.string.move_unsupported, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pendingMoveEntry = entry;
+        try {
+            startActivityForResult(intent, MOVE_TREE_REQUEST);
+        } catch (ActivityNotFoundException | SecurityException failure) {
+            pendingMoveEntry = null;
+            Toast.makeText(this, R.string.move_unsupported, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void handleMoveTreeResult(int resultCode, Intent data) {
+        MediaEntry entry = pendingMoveEntry;
+        pendingMoveEntry = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null || entry == null) {
+            Toast.makeText(this, R.string.move_cancelled, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Uri targetTree = data.getData();
+        try {
+            if (!"content".equals(targetTree.getScheme()) || !DocumentsContract.isTreeUri(targetTree)) {
+                Toast.makeText(this, R.string.move_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
+                int mode = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                if ((data.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+                    mode |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                }
+                try {
+                    getContentResolver().takePersistableUriPermission(targetTree, mode);
+                } catch (SecurityException ignored) {
+                    // a temporary grant is enough for this move
+                }
+            }
+        } catch (RuntimeException failure) {
+            Toast.makeText(this, R.string.move_failed, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        moveDocument(entry, targetTree);
+    }
+
+    private void moveDocument(MediaEntry entry, Uri targetTree) {
+        String oldKey = keyOf(entry);
+        storage.execute(() -> {
+            boolean ok;
+            String newKey = oldKey;
+            try {
+                Uri sourceUri = Uri.parse(entry.location);
+                String documentId = DocumentsContract.getDocumentId(sourceUri);
+                int slash = documentId.lastIndexOf('/');
+                String parentId = slash > 0 ? documentId.substring(0, slash)
+                        : DocumentsContract.getTreeDocumentId(sourceUri);
+                Uri sourceParent = DocumentsContract.buildDocumentUriUsingTree(sourceUri, parentId);
+                String targetParentId = DocumentsContract.getTreeDocumentId(targetTree);
+                Uri targetParent = DocumentsContract.buildDocumentUriUsingTree(targetTree, targetParentId);
+                Uri moved = DocumentsContract.moveDocument(getContentResolver(), sourceUri, sourceParent, targetParent);
+                ok = moved != null;
+                if (ok) {
+                    String derived = MetadataRules.keyForLocation(moved.toString());
+                    if (derived != null) newKey = derived;
+                }
+            } catch (Exception failure) {
+                ok = false;
+            }
+            boolean success = ok;
+            String targetKey = newKey;
+            main.post(() -> {
+                if (isDestroyed()) return;
+                if (!success) {
+                    Toast.makeText(this, R.string.move_failed, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (oldKey != null) meta.migrateKey(oldKey, targetKey);
+                refreshOverrides();
+                Toast.makeText(this, R.string.move_done, Toast.LENGTH_SHORT).show();
+                if (scanner != null) scanner.scheduleNow();
+                refreshCurrentList();
+            });
+        });
+    }
+
     private void loadSource(MediaRepository.Source candidate) {
         loadSource(candidate, () -> { });
     }
 
     private void loadSource(MediaRepository.Source candidate, Runnable committed) {
         int request = ++loadEpoch;
+        String previousRoot = source == null ? null : source.root;
         loadingSource = true;
         loader.clear();
         status.setText(R.string.loading);
@@ -573,14 +879,30 @@ public final class MainActivity extends Activity {
                     committed.run();
                     source = candidate;
                     index = loadedIndex;
+                    refreshOverrides();
+                    if (scanner != null) scanner.schedule(candidate, includeImages, includeVideos);
+                    boolean sameSource = candidate.root != null && candidate.root.equals(previousRoot);
                     parents.clear();
                     categories.clear();
                     categories.add(new MediaEntry(candidate.root, getString(R.string.current_directory), MediaEntry.Kind.DIRECTORY, null));
                     for (MediaEntry entry : loaded) if (entry.kind == MediaEntry.Kind.DIRECTORY) categories.add(entry);
                     selectedCategory = categories.get(0);
+                    if (sameSource && currentLocation != null) {
+                        for (MediaEntry category : categories) {
+                            if (currentLocation.equals(category.location)) { selectedCategory = category; break; }
+                        }
+                    }
                     renderCategories();
-                    applyDirectory(candidate.root, getString(R.string.current_directory), loaded, null);
-                    focusCategory();
+                    if (sameSource && favoritesSelected) {
+                        showFavorites();
+                    } else if (sameSource && searchSelected && lastSearchQuery != null) {
+                        runSearch(lastSearchQuery);
+                    } else if (sameSource && currentLocation != null && !currentLocation.equals(candidate.root)) {
+                        loadDirectory(currentLocation, currentTitle, null, () -> { });
+                    } else {
+                        applyDirectory(candidate.root, getString(R.string.current_directory), loaded, null);
+                        focusCategory();
+                    }
                 });
             } catch (IOException | RuntimeException failure) {
                 main.post(() -> {
@@ -637,11 +959,19 @@ public final class MainActivity extends Activity {
             layout.bottomMargin = dp(6);
             categoryViews.addView(item, layout);
         }
-        LinearLayout aiRow = buildAiRow();
+        aiRowView = buildAiRow();
         LinearLayout.LayoutParams aiLayout = new LinearLayout.LayoutParams(-1, dp(58));
         aiLayout.bottomMargin = dp(6);
         if (!categories.isEmpty()) aiLayout.topMargin = dp(10);
-        categoryViews.addView(aiRow, aiLayout);
+        categoryViews.addView(aiRowView, aiLayout);
+        favoritesRowView = buildSimpleRow(R.string.favorite_category, R.string.favorite_row_tag, this::showFavorites);
+        LinearLayout.LayoutParams favoriteLayout = new LinearLayout.LayoutParams(-1, dp(58));
+        favoriteLayout.bottomMargin = dp(6);
+        categoryViews.addView(favoritesRowView, favoriteLayout);
+        searchRowView = buildSimpleRow(R.string.search_entry, 0, this::promptSearch);
+        LinearLayout.LayoutParams searchLayout = new LinearLayout.LayoutParams(-1, dp(58));
+        searchLayout.bottomMargin = dp(6);
+        categoryViews.addView(searchRowView, searchLayout);
         markSelectedCategory();
     }
 
@@ -685,23 +1015,86 @@ public final class MainActivity extends Activity {
         return item;
     }
 
+    private LinearLayout buildSimpleRow(int labelRes, int badgeRes, Runnable action) {
+        LinearLayout item = row();
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setBackgroundResource(R.drawable.bg_category);
+        item.setClipToOutline(true);
+        item.setFocusable(true);
+        item.setFocusableInTouchMode(true);
+        item.setClickable(true);
+        item.setPadding(dp(10), 0, dp(10), 0);
+        View accent = new View(this);
+        accent.setBackgroundResource(R.drawable.bg_accent_bar);
+        accent.setVisibility(View.INVISIBLE);
+        LinearLayout.LayoutParams accentLayout = new LinearLayout.LayoutParams(dp(4), dp(28));
+        accentLayout.rightMargin = dp(14);
+        item.addView(accent, accentLayout);
+        TextView label = text(17);
+        label.setText(labelRes);
+        label.setTextColor(getColorStateList(R.color.category_text));
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        item.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+        if (badgeRes != 0) {
+            TextView badge = text(11);
+            badge.setText(badgeRes);
+            badge.setTypeface(null, Typeface.BOLD);
+            badge.setTextColor(Color.rgb(143, 216, 250));
+            badge.setBackgroundResource(R.drawable.bg_tag);
+            badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+            item.addView(badge);
+        }
+        item.setOnClickListener(view -> action.run());
+        item.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (grid.getVisibility() == View.VISIBLE && !entries.isEmpty()) {
+                    grid.requestFocus();
+                    grid.setSelection(Math.max(0, grid.getSelectedItemPosition()));
+                } else action.run();
+                return true;
+            }
+            return false;
+        });
+        item.setOnFocusChangeListener((view, hasFocus) -> view.animate()
+                .scaleX(hasFocus ? 1.03f : 1f).scaleY(hasFocus ? 1.03f : 1f).setDuration(120).start());
+        return item;
+    }
+
     private void markSelectedCategory() {
-        sidebarHint.setVisibility(selectedCategory == null && !aiSelected ? View.VISIBLE : View.GONE);
+        boolean special = aiSelected || favoritesSelected || searchSelected;
+        sidebarHint.setVisibility(selectedCategory == null && !special ? View.VISIBLE : View.GONE);
         for (int position = 0; position < categories.size(); position++) {
             LinearLayout item = (LinearLayout) categoryViews.getChildAt(position);
             boolean selected = categories.get(position) == selectedCategory;
             item.setSelected(selected);
             item.getChildAt(0).setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
         }
-        View aiRow = categoryViews.getChildAt(categories.size());
-        if (aiRow instanceof LinearLayout) {
-            aiRow.setSelected(aiSelected);
-            ((LinearLayout) aiRow).getChildAt(0).setVisibility(aiSelected ? View.VISIBLE : View.INVISIBLE);
-        }
+        markRow(aiRowView, aiSelected);
+        markRow(favoritesRowView, favoritesSelected);
+        markRow(searchRowView, searchSelected);
+    }
+
+    private void markRow(View row, boolean selected) {
+        if (!(row instanceof LinearLayout)) return;
+        row.setSelected(selected);
+        ((LinearLayout) row).getChildAt(0).setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
     }
 
     private void focusCategory() {
-        int position = aiSelected ? categories.size() : Math.max(0, categories.indexOf(selectedCategory));
+        if (aiSelected) {
+            focusForRemote(aiFirstAction);
+            return;
+        }
+        if (favoritesSelected && favoritesRowView != null) {
+            focusForRemote(favoritesRowView);
+            return;
+        }
+        if (searchSelected && searchRowView != null) {
+            focusForRemote(searchRowView);
+            return;
+        }
+        int position = Math.max(0, categories.indexOf(selectedCategory));
         if (categoryViews.getChildCount() > position) focusForRemote(categoryViews.getChildAt(position));
         else focusForRemote(refresh);
     }
@@ -709,6 +1102,8 @@ public final class MainActivity extends Activity {
     private void showAiPanel() {
         if (selectionMode) return;
         aiSelected = true;
+        favoritesSelected = false;
+        searchSelected = false;
         selectedCategory = null;
         parents.clear();
         markSelectedCategory();
@@ -953,8 +1348,198 @@ public final class MainActivity extends Activity {
             status.setText(R.string.ai_panel_status);
             refreshAiStatus();
             focusForRemote(aiFirstAction);
+        } else {
+            restoreCurrentView(null);
+        }
+    }
+
+    private void restoreCurrentView(String focus) {
+        if (favoritesSelected) {
+            showFavorites();
+        } else if (searchSelected && lastSearchQuery != null) {
+            runSearch(lastSearchQuery);
+        } else if (aiSelected) {
+            restoreAfterSelection();
         } else if (source != null) {
-            applyDirectory(currentLocation, currentTitle, entries, null);
+            applyDirectory(currentLocation, currentTitle, entries, focus);
+        }
+    }
+
+    private void refreshOverrides() {
+        titleOverrides.clear();
+        tagOverrides.clear();
+        if (meta == null) return;
+        for (Map.Entry<String, MetadataStore.TitleOverride> entry : meta.allOverrides().entrySet()) {
+            MetadataStore.TitleOverride value = entry.getValue();
+            if (value.customTitle != null && !value.customTitle.isEmpty()) {
+                titleOverrides.put(entry.getKey(), value.customTitle);
+            }
+            if (value.tags != null && !value.tags.isEmpty()) tagOverrides.put(entry.getKey(), value.tags);
+        }
+    }
+
+    private static String keyOf(MediaEntry entry) {
+        return entry == null ? null : MetadataRules.keyForLocation(entry.location);
+    }
+
+    private static boolean isMediaStoreEntry(MediaEntry entry) {
+        return entry != null && entry.location != null && entry.location.startsWith("content://media/");
+    }
+
+    private String displayName(MediaEntry entry) {
+        if (entry == null) return "";
+        String key = keyOf(entry);
+        String custom = key == null ? null : titleOverrides.get(key);
+        return custom == null || custom.isEmpty() ? entry.name : custom;
+    }
+
+    private String tagsOf(MediaEntry entry) {
+        String key = keyOf(entry);
+        String tags = key == null ? null : tagOverrides.get(key);
+        return tags == null ? "" : tags;
+    }
+
+    private String displayWithTags(MediaEntry entry) {
+        String name = displayName(entry);
+        String tags = tagsOf(entry);
+        return tags.isEmpty() ? name : name + " · " + tags;
+    }
+
+    private void showFavorites() {
+        if (selectionMode) return;
+        aiSelected = false;
+        searchSelected = false;
+        favoritesSelected = true;
+        selectedCategory = null;
+        parents.clear();
+        markSelectedCategory();
+        refreshOverrides();
+        int request = ++loadEpoch;
+        status.setText(R.string.loading);
+        storage.execute(() -> {
+            List<MediaEntry> result = new ArrayList<>();
+            String missing = getString(R.string.favorite_missing);
+            for (MetadataStore.MediaItem item : meta.favoriteItems()) {
+                String label = item.present ? item.name : item.name + " " + missing;
+                result.add(new MediaEntry(item.location, label, item.kind, item.modifiedMillis, item.durationMillis));
+            }
+            main.post(() -> {
+                if (isDestroyed() || request != loadEpoch || !favoritesSelected) return;
+                applySpecialList(result, R.string.favorite_category, R.string.favorites_empty, null);
+            });
+        });
+    }
+
+    private void applySpecialList(List<MediaEntry> loaded, int headingRes, int emptyRes, String summary) {
+        aiPanel.setVisibility(View.GONE);
+        welcome.setVisibility(View.GONE);
+        grid.setVisibility(View.VISIBLE);
+        heading.setText(headingRes);
+        entries = loaded;
+        count.setText(getString(R.string.item_count, loaded.size()));
+        status.setText(loaded.isEmpty() ? getString(emptyRes)
+                : summary != null ? summary : getString(R.string.grid_action_hint));
+        ((BaseAdapter) grid.getAdapter()).notifyDataSetChanged();
+        grid.setSelection(0);
+        focusForRemote(grid);
+    }
+
+    private void promptSearch() {
+        if (selectionMode) return;
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setHint(R.string.search_hint);
+        input.setSingleLine(true);
+        if (lastSearchQuery != null) {
+            input.setText(lastSearchQuery);
+            input.setSelection(input.getText().length());
+        }
+        FrameLayout container = new FrameLayout(this);
+        container.setPadding(dp(20), dp(6), dp(20), 0);
+        container.addView(input);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.search_dialog_title)
+                .setView(container)
+                .setPositiveButton(R.string.search_entry, (d, which) -> runSearch(input.getText().toString()))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        input.requestFocus();
+    }
+
+    private void runSearch(String query) {
+        String trimmed = query == null ? "" : query.trim();
+        if (trimmed.isEmpty() || selectionMode) return;
+        lastSearchQuery = trimmed;
+        aiSelected = false;
+        favoritesSelected = false;
+        searchSelected = true;
+        selectedCategory = null;
+        parents.clear();
+        markSelectedCategory();
+        refreshOverrides();
+        int request = ++loadEpoch;
+        status.setText(R.string.loading);
+        storage.execute(() -> {
+            List<MediaEntry> result = new ArrayList<>();
+            for (MetadataStore.MediaItem item : meta.search(trimmed, 200)) result.add(item.toEntry());
+            main.post(() -> {
+                if (isDestroyed() || request != loadEpoch || !searchSelected) return;
+                applySpecialList(result, R.string.search_heading, R.string.search_empty,
+                        getString(R.string.search_results, result.size()));
+            });
+        });
+    }
+
+    private void refreshCurrentList() {
+        if (favoritesSelected) {
+            showFavorites();
+        } else if (searchSelected && lastSearchQuery != null) {
+            runSearch(lastSearchQuery);
+        } else if (source != null && currentLocation != null) {
+            loadDirectory(currentLocation, currentTitle, null, () -> { });
+        } else if (grid.getAdapter() != null) {
+            ((BaseAdapter) grid.getAdapter()).notifyDataSetChanged();
+        }
+    }
+
+    private void showItemActions(int position) {
+        if (selectionMode || position < 0 || position >= entries.size()) return;
+        MediaEntry entry = entries.get(position);
+        if (entry.kind == MediaEntry.Kind.DIRECTORY) return;
+        String key = keyOf(entry);
+        if (key == null) return;
+        List<String> options = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        options.add(getString(meta.isFavorite(key) ? R.string.favorite_remove : R.string.favorite_add));
+        actions.add(() -> toggleFavorite(entry));
+        options.add(getString(R.string.action_edit));
+        actions.add(() -> editEntry(entry));
+        options.add(getString(R.string.action_delete));
+        actions.add(() -> deleteEntry(entry));
+        options.add(getString(R.string.action_move));
+        actions.add(() -> moveEntry(entry));
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.item_actions, displayWithTags(entry)))
+                .setItems(options.toArray(new String[0]), (dialog, which) -> {
+                    if (which >= 0 && which < actions.size()) actions.get(which).run();
+                })
+                .show();
+    }
+
+    private void toggleFavorite(MediaEntry entry) {
+        String key = keyOf(entry);
+        if (key == null) return;
+        boolean now = meta.toggleFavorite(key, entry);
+        Toast.makeText(this, now ? R.string.favorite_done : R.string.favorite_removed, Toast.LENGTH_SHORT).show();
+        if (favoritesSelected) {
+            showFavorites();
+        } else if (searchSelected && lastSearchQuery != null) {
+            runSearch(lastSearchQuery);
+        } else if (grid.getAdapter() != null) {
+            ((BaseAdapter) grid.getAdapter()).notifyDataSetChanged();
         }
     }
 
@@ -1096,6 +1681,9 @@ public final class MainActivity extends Activity {
         currentTitle = title;
         entries = loaded;
         aiSelected = false;
+        favoritesSelected = false;
+        searchSelected = false;
+        markSelectedCategory();
         aiPanel.setVisibility(View.GONE);
         if (source != null) {
             sourceText.setText(source.label);
@@ -1145,7 +1733,7 @@ public final class MainActivity extends Activity {
             loadDirectory(entry.location, currentTitle + " / " + entry.name, entry.location, () -> parents.push(previous));
         } else if (entry.kind == MediaEntry.Kind.IMAGE) {
             openImage(entry.location);
-        } else openVideo(entry.location, entry.name);
+        } else openVideo(entry);
     }
 
     private void openImage(String location) {
@@ -1164,7 +1752,7 @@ public final class MainActivity extends Activity {
         picture = new ImageView(this);
         picture.setFocusable(true);
         picture.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        picture.setContentDescription(images.get(currentImage).name);
+        picture.setContentDescription(displayWithTags(images.get(currentImage)));
         viewer.addView(picture, new FrameLayout.LayoutParams(-1, -1));
         pictureHeading = text(17);
         pictureHeading.setTypeface(null, Typeface.BOLD);
@@ -1232,8 +1820,9 @@ public final class MainActivity extends Activity {
         int request = ++pictureEpoch;
         if (pictureRequest != null) pictureRequest.cancel(true);
         picture.setImageDrawable(null);
-        picture.setContentDescription(entry.name);
-        pictureHeading.setText(getString(R.string.image_counter, position + 1, images.size(), entry.name));
+        String label = displayWithTags(entry);
+        picture.setContentDescription(label);
+        pictureHeading.setText(getString(R.string.image_counter, position + 1, images.size(), label));
         pictureNote.setText(R.string.loading);
         pictureRequest = loader.load(entry.location, 1920, 1080, false, bitmap -> {
             if (isDestroyed() || viewer == null || request != pictureEpoch) return;
@@ -1271,14 +1860,32 @@ public final class MainActivity extends Activity {
         slideshowButton = null;
         browser.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         images.clear();
-        applyDirectory(currentLocation, currentTitle, entries, focus);
+        restoreCurrentView(focus);
     }
 
-    private void openVideo(String location, String name) {
+    private void openVideo(MediaEntry target) {
         loadEpoch++;
         loadingSource = false;
         status.setText(modeHint());
-        currentVideoLocation = location;
+        videoQueue.clear();
+        for (MediaEntry candidate : entries) {
+            if (candidate.kind == MediaEntry.Kind.VIDEO) videoQueue.add(candidate);
+        }
+        int found = -1;
+        for (int position = 0; position < videoQueue.size(); position++) {
+            if (videoQueue.get(position).location.equals(target.location)) { found = position; break; }
+        }
+        if (found < 0) {
+            videoQueue.add(0, target);
+            found = 0;
+        }
+        videoQueueIndex = found;
+        buildVideoViewer();
+        focusForRemote(videoStage);
+        prepareQueueItem();
+    }
+
+    private void buildVideoViewer() {
         videoPrepared = false;
         videoSeekable = false;
         videoEnded = false;
@@ -1289,15 +1896,13 @@ public final class MainActivity extends Activity {
         videoViewer.addView(videoSurface, new FrameLayout.LayoutParams(-1, -1));
         videoStage = new View(this);
         videoStage.setFocusable(true);
-        videoStage.setContentDescription(name);
         videoViewer.addView(videoStage, new FrameLayout.LayoutParams(-1, -1));
-        TextView videoHeading = text(17);
-        videoHeading.setTypeface(null, Typeface.BOLD);
-        videoHeading.setTextColor(Color.WHITE);
-        videoHeading.setBackgroundResource(R.drawable.bg_scrim_top);
-        videoHeading.setPadding(dp(28), dp(18), dp(28), dp(46));
-        videoHeading.setText(name);
-        videoViewer.addView(videoHeading);
+        videoHeadingView = text(17);
+        videoHeadingView.setTypeface(null, Typeface.BOLD);
+        videoHeadingView.setTextColor(Color.WHITE);
+        videoHeadingView.setBackgroundResource(R.drawable.bg_scrim_top);
+        videoHeadingView.setPadding(dp(28), dp(18), dp(28), dp(46));
+        videoViewer.addView(videoHeadingView);
         LinearLayout bottom = column();
         bottom.setBackgroundResource(R.drawable.bg_scrim_bottom);
         bottom.setPadding(dp(28), dp(52), dp(28), dp(20));
@@ -1313,6 +1918,12 @@ public final class MainActivity extends Activity {
         addAction(videoControls, rewindButton);
         forwardButton = button(R.string.forward_10, () -> seekVideo(BrowserRules.VIDEO_SEEK_STEP_MILLIS));
         addAction(videoControls, forwardButton);
+        videoPrevButton = button(R.string.video_prev, () -> stepQueue(-1));
+        addAction(videoControls, videoPrevButton);
+        videoNextButton = button(R.string.video_next, () -> stepQueue(1));
+        addAction(videoControls, videoNextButton);
+        videoLoopButton = button(PlaybackRules.loopLabelRes(videoLoopMode), this::cycleLoop);
+        addAction(videoControls, videoLoopButton);
         addAction(videoControls, button(R.string.back_to_list, this::closeVideo));
         rewindButton.setEnabled(false);
         forwardButton.setEnabled(false);
@@ -1337,8 +1948,50 @@ public final class MainActivity extends Activity {
         });
         browser.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         root.addView(videoViewer, new FrameLayout.LayoutParams(-1, -1));
-        focusForRemote(videoStage);
+    }
+
+    private void prepareQueueItem() {
+        if (videoQueue.isEmpty() || videoViewer == null || videoSurface == null) return;
+        MediaEntry item = videoQueue.get(videoQueueIndex);
+        currentVideoLocation = item.location;
+        videoPrepared = false;
+        videoSeekable = false;
+        videoEnded = false;
+        videoFailed = false;
+        videoResumeMillis = 0;
+        videoLastSaveMs = 0;
+        String itemLabel = displayWithTags(item);
+        if (videoHeadingView != null) {
+            videoHeadingView.setText(videoQueue.size() > 1
+                    ? getString(R.string.video_counter, videoQueueIndex + 1, videoQueue.size(), itemLabel)
+                    : itemLabel);
+        }
+        if (videoStage != null) videoStage.setContentDescription(itemLabel);
+        MetadataStore.Position saved = meta.position(MetadataRules.keyForLocation(item.location));
+        if (saved != null && MetadataRules.isResumable(saved.positionMillis, saved.durationMillis)) {
+            videoResumeMillis = saved.positionMillis;
+        }
+        boolean multi = videoQueue.size() > 1;
+        if (videoPrevButton != null) videoPrevButton.setEnabled(multi);
+        if (videoNextButton != null) videoNextButton.setEnabled(multi);
+        videoSurface.stopPlayback();
         loadVideo();
+    }
+
+    private void stepQueue(int delta) {
+        if (videoQueue.isEmpty() || videoViewer == null) return;
+        int target = PlaybackRules.manualStep(videoQueueIndex, delta, videoQueue.size(), videoLoopMode);
+        if (target < 0 || target == videoQueueIndex) return;
+        saveVideoProgress();
+        videoQueueIndex = target;
+        prepareQueueItem();
+        scheduleVideoControlsAutoHide();
+    }
+
+    private void cycleLoop() {
+        videoLoopMode = PlaybackRules.cycleLoopMode(videoLoopMode);
+        getPreferences(MODE_PRIVATE).edit().putInt("loop", videoLoopMode).apply();
+        if (videoLoopButton != null) videoLoopButton.setText(PlaybackRules.loopLabelRes(videoLoopMode));
     }
 
     private void loadVideo() {
@@ -1360,6 +2013,13 @@ public final class MainActivity extends Activity {
             videoSeekable = duration > 0;
             if (rewindButton != null) rewindButton.setEnabled(videoSeekable);
             if (forwardButton != null) forwardButton.setEnabled(videoSeekable);
+            if (videoResumeMillis > 0 && MetadataRules.isResumable(videoResumeMillis, duration)) {
+                long upper = duration > 0 ? Math.max(0, duration - 1000) : videoResumeMillis;
+                long target = Math.min(videoResumeMillis, upper);
+                videoSurface.seekTo((int) Math.min(Integer.MAX_VALUE, target));
+                Toast.makeText(this, getString(R.string.video_resumed, BrowserRules.formatTime(target)), Toast.LENGTH_SHORT).show();
+            }
+            videoResumeMillis = 0;
             if (foreground) videoSurface.start();
             if (videoPlayButton != null) videoPlayButton.setText(videoSurface.isPlaying() ? R.string.pause : R.string.play);
             updateVideoStatus();
@@ -1367,6 +2027,13 @@ public final class MainActivity extends Activity {
         });
         videoSurface.setOnCompletionListener(mp -> {
             if (videoViewer == null) return;
+            if (currentVideoLocation != null) meta.clearPosition(MetadataRules.keyForLocation(currentVideoLocation));
+            int next = PlaybackRules.afterCompletion(videoQueueIndex, videoQueue.size(), videoLoopMode);
+            if (next >= 0) {
+                videoQueueIndex = next;
+                main.post(this::prepareQueueItem);
+                return;
+            }
             videoEnded = true;
             if (videoPlayButton != null) videoPlayButton.setText(R.string.replay);
             updateVideoStatus();
@@ -1400,6 +2067,7 @@ public final class MainActivity extends Activity {
         if (videoSurface.isPlaying()) {
             videoSurface.pause();
             main.removeCallbacks(videoProgressTick);
+            saveVideoProgress();
         } else {
             if (videoEnded) {
                 videoEnded = false;
@@ -1432,6 +2100,16 @@ public final class MainActivity extends Activity {
         if (videoViewer != null && videoPrepared && !videoEnded && !videoFailed && foreground) {
             main.postDelayed(videoProgressTick, 500);
         }
+    }
+
+    private void saveVideoProgress() {
+        if (videoViewer == null || videoSurface == null || !videoPrepared || videoEnded || videoFailed) return;
+        if (currentVideoLocation == null) return;
+        int position = videoSurface.getCurrentPosition();
+        if (position <= 0) return;
+        int duration = videoSurface.getDuration();
+        meta.savePosition(MetadataRules.keyForLocation(currentVideoLocation), position, duration > 0 ? duration : 0);
+        videoLastSaveMs = System.currentTimeMillis();
     }
 
     private void updateVideoStatus() {
@@ -1478,6 +2156,7 @@ public final class MainActivity extends Activity {
 
     private void closeVideo() {
         if (videoViewer == null) return;
+        saveVideoProgress();
         main.removeCallbacks(videoProgressTick);
         main.removeCallbacks(videoControlsAutoHide);
         String focus = currentVideoLocation;
@@ -1497,12 +2176,20 @@ public final class MainActivity extends Activity {
         videoPlayButton = null;
         rewindButton = null;
         forwardButton = null;
+        videoPrevButton = null;
+        videoNextButton = null;
+        videoLoopButton = null;
+        videoHeadingView = null;
+        videoQueue.clear();
+        videoQueueIndex = 0;
+        videoResumeMillis = 0;
+        videoLastSaveMs = 0;
         videoPrepared = false;
         videoSeekable = false;
         videoEnded = false;
         videoFailed = false;
         browser.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
-        applyDirectory(currentLocation, currentTitle, entries, focus);
+        restoreCurrentView(focus);
     }
 
     @Override public void onBackPressed() {
@@ -1557,6 +2244,9 @@ public final class MainActivity extends Activity {
         currentTitle = null;
         selectedCategory = null;
         aiSelected = false;
+        favoritesSelected = false;
+        searchSelected = false;
+        lastSearchQuery = null;
         aiCandidates.clear();
         aiPicked.clear();
         aiCaptions.clear();
@@ -1590,6 +2280,7 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(videoControlsAutoHide);
         if (videoSurface != null && videoPrepared && !videoEnded && !videoFailed) {
             videoSurface.pause();
+            saveVideoProgress();
             if (videoPlayButton != null) videoPlayButton.setText(R.string.play);
             updateVideoStatus();
         }
@@ -1614,6 +2305,12 @@ public final class MainActivity extends Activity {
             surface.stopPlayback();
         }
         videoViewer = null;
+        if (libraryObserver != null) {
+            getContentResolver().unregisterContentObserver(libraryObserver);
+            libraryObserver = null;
+        }
+        if (scanner != null) scanner.close();
+        if (meta != null) meta.close();
         storage.shutdownNow();
         loader.close();
         super.onDestroy();
@@ -1749,13 +2446,16 @@ public final class MainActivity extends Activity {
             boolean showDuration = video && entry.durationMillis != null;
             holder.duration.setVisibility(showDuration ? View.VISIBLE : View.GONE);
             if (showDuration) holder.duration.setText(BrowserRules.formatTime(entry.durationMillis));
-            holder.label.setText(entry.name);
+            String label = displayName(entry);
+            holder.label.setText(label);
             holder.badge.setVisibility(selectionMode && selectedLocations.contains(entry.location)
                     ? View.VISIBLE : View.GONE);
-            holder.meta.setText(entry.kind == MediaEntry.Kind.DIRECTORY ? R.string.kind_folder
+            String kindLabel = getString(entry.kind == MediaEntry.Kind.DIRECTORY ? R.string.kind_folder
                     : entry.kind == MediaEntry.Kind.VIDEO ? R.string.kind_video : R.string.kind_image);
-            card.setContentDescription(entry.kind == MediaEntry.Kind.DIRECTORY ? getString(R.string.folder_label, entry.name)
-                    : entry.kind == MediaEntry.Kind.VIDEO ? getString(R.string.video_label, entry.name) : entry.name);
+            String entryTags = tagsOf(entry);
+            holder.meta.setText(entryTags.isEmpty() ? kindLabel : kindLabel + " · " + entryTags);
+            card.setContentDescription(entry.kind == MediaEntry.Kind.DIRECTORY ? getString(R.string.folder_label, label)
+                    : entry.kind == MediaEntry.Kind.VIDEO ? getString(R.string.video_label, label) : label);
             if (entry.kind == MediaEntry.Kind.IMAGE) loader.load(entry.location, 320, 180, true, bitmap -> {
                 if (!isDestroyed() && entry.location.equals(holder.thumbnail.getTag()) && bitmap != null) {
                     holder.thumbnail.setImageBitmap(bitmap);

@@ -28,6 +28,10 @@ public final class ImageIndex {
         this.skippedRows = skippedRows;
     }
 
+    public List<Row> rows() {
+        return new ArrayList<>(rows);
+    }
+
     public List<MediaEntry> children(String directory) {
         String current = BrowserRules.normalizedDirectory(directory);
         Map<String, MediaEntry> folders = new LinkedHashMap<>();
